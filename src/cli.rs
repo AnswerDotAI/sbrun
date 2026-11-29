@@ -111,10 +111,7 @@ Config:\n\
     )
 }
 
-/// Normalize one argument into a canonical long flag name plus optional
-/// inline (`--flag=value`) value. `Ok(None)` means the argument is not an
-/// option and starts the command. Unknown options are errors here (short
-/// form) or in the caller's match (long form).
+/// Normalize one argument into a canonical long flag name plus optional inline (`--flag=value`) value. `Ok(None)` means the argument is not an option and starts the command. Unknown options are errors here (short form) or in the caller's match (long form).
 fn parse_option(arg: &OsStr) -> Result<Option<(String, Option<OsString>)>> {
     let bytes = arg.as_encoded_bytes();
     if !bytes.starts_with(b"-") || bytes == b"-" { return Ok(None); }

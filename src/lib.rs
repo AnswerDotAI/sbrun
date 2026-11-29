@@ -4,8 +4,7 @@ pub mod config;
 mod error;
 pub mod host;
 pub mod pathutil;
-#[cfg(target_os = "macos")]
-pub mod profile;
+#[cfg(target_os = "macos")] pub mod profile;
 pub mod prompt;
 pub mod sandbox;
 
@@ -50,8 +49,7 @@ pub struct Options { pub write: Vec<PathBuf>, pub env_dir: Vec<String>, pub unse
 pub enum RunTarget { InteractiveShell, ShellCommand(String), Exec(Vec<OsString>) }
 
 pub fn run(target: RunTarget, mut options: Options) -> Result<Infallible> {
-    #[cfg(target_os = "linux")]
-    let privilege_guard = sandbox::temporarily_drop_to_real_user()?;
+    #[cfg(target_os = "linux")] let privilege_guard = sandbox::temporarily_drop_to_real_user()?;
 
     let host = host::current()?;
     let workdir = env::current_dir().map_err(|err| Error::io("get current directory", err))?;
@@ -66,8 +64,7 @@ pub fn run(target: RunTarget, mut options: Options) -> Result<Infallible> {
     pathutil::refuse_redirected_regular_stdio(&workdir, &allowed)?;
 
     let histfile = host.home.as_ref().map(|home| home.join(host::history_file_name(&host.shell)));
-    #[cfg(target_os = "linux")]
-    let histfile = histfile.filter(|path| ensure_file(path));
+    #[cfg(target_os = "linux")] let histfile = histfile.filter(|path| ensure_file(path));
     let envdir_root = prepare_env_dirs(&workdir, &options.env_dir)?;
     let env_map = build_child_env(&host, &workdir, histfile.as_deref(), envdir_root.as_deref(), &options.env_dir, &options.unset_env);
     let mut command = build_command(target, &host.shell, &workdir, &env_map)?;
@@ -108,8 +105,7 @@ fn prepare_env_dirs(workdir: &Path, env_dir: &[String]) -> Result<Option<PathBuf
     Ok(Some(root))
 }
 
-/// The Linux sandbox can only bind-mount existing files, so the history file
-/// must exist before entering the sandbox. Failure just means no history.
+/// The Linux sandbox can only bind-mount existing files, so the history file must exist before entering the sandbox. Failure just means no history.
 #[cfg(target_os = "linux")]
 fn ensure_file(path: &Path) -> bool { use std::fs::OpenOptions; OpenOptions::new().append(true).create(true).open(path).is_ok() }
 

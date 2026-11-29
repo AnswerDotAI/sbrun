@@ -1,12 +1,9 @@
-#[cfg(target_os = "linux")]
-use std::{fs, path::Path, process::Command};
+#[cfg(target_os = "linux")] use std::{fs, path::Path, process::Command};
 
 use crate::error::{Error, Result};
 
-#[cfg(target_os = "linux")]
-const SYSCTL_CONFIG_PATH: &str = "/etc/sysctl.d/90-sbrun.conf";
-#[cfg(target_os = "linux")]
-const SYSCTL_CONFIG: &str = "kernel.unprivileged_userns_clone=1\nkernel.apparmor_restrict_unprivileged_userns=0\n";
+#[cfg(target_os = "linux")] const SYSCTL_CONFIG_PATH: &str = "/etc/sysctl.d/90-sbrun.conf";
+#[cfg(target_os = "linux")] const SYSCTL_CONFIG: &str = "kernel.unprivileged_userns_clone=1\nkernel.apparmor_restrict_unprivileged_userns=0\n";
 
 pub fn kernel_install() -> Result<()> {
     #[cfg(target_os = "linux")]
