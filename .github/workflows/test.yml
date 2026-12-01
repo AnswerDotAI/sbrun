@@ -28,11 +28,8 @@ jobs:
         with:
           r2-url: ${{ secrets.SCCACHE_R2 }}
 
-      - name: Set up uv
+      - name: Set up Python and uv
         uses: AnswerDotAI/workflows/setup-uv@master
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
