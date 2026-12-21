@@ -1,14 +1,15 @@
-import os, subprocess, platform, pytest
+import os, subprocess, platform, pytest, tomllib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-SBRUN = Path(__file__).resolve().parent.parent / "target/debug/sbrun"
+ROOT = Path(__file__).resolve().parent.parent
+SBRUN = ROOT / "target/debug/sbrun"
 IS_LINUX = platform.system() == "Linux"
-IS_MACOS = platform.system() == "Darwin"
 
-def sbrun(*args, env_override=None, cwd=None, stdin=None, allow_fail=False):
-    env = {**os.environ, "SBRUN_ALLOW_STDIO_REDIRECTS": "1", "XDG_CONFIG_DIRS": "/nonexistent", "XDG_CONFIG_HOME": "/nonexistent"}
+def sbrun(*args, env_override=None, cwd=None, stdout=subprocess.PIPE, allow_fail=False):
+    env = {**os.environ, "SBRUN_ALLOW_STDIO_REDIRECTS": "0", "XDG_CONFIG_DIRS": "/nonexistent", "XDG_CONFIG_HOME": "/nonexistent"}
     if env_override: env.update(env_override)
-    r = subprocess.run([str(SBRUN), *args], capture_output=True, text=True, env=env, cwd=cwd, input=stdin)
+    r = subprocess.run([SBRUN, *args], stdout=stdout, stderr=subprocess.PIPE, text=True, env=env, cwd=cwd)
     if not allow_fail: assert r.returncode == 0, f"sbrun failed:\nstdout: {r.stdout}\nstderr: {r.stderr}"
     return r
 
@@ -19,9 +20,7 @@ def test_help():
     for flag in ("--kernel-install", "--write PATH", "--env-dir VAR", "--unset-env VAR", "--config PATH", "--no-config"): assert flag in r.stdout
 
 def test_version():
-    cargo = Path(__file__).resolve().parent.parent / "Cargo.toml"
-    import tomllib
-    version = tomllib.loads(cargo.read_text())["package"]["version"]
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
     assert sbrun("--version").stdout.strip() == f"sbrun {version}"
 
 def test_unknown_option():
@@ -79,34 +78,28 @@ def test_cwd_writable(tmp_path):
     r = sbrun("--no-config", "--", "sh", "-c", "touch testfile && echo ok", cwd=tmp_path)
     assert r.stdout.strip() == "ok"
 
-def test_root_readonly():
-    r = sbrun("--no-config", "--", "sh", "-c", "touch /sbrun-nope 2>&1; echo $?")
-    assert r.stdout.strip() != "0"
-
-def test_home_readonly():
-    home = os.environ.get("HOME", "/tmp")
-    r = sbrun("--no-config", "--", "sh", "-c", f"touch {home}/.sbrun-nope 2>&1; echo $?")
-    assert r.stdout.strip() != "0"
+@pytest.mark.parametrize("path", [Path("/"), Path.home()])
+def test_readonly(path):
+    r = sbrun("--no-config", "--", "touch", path / ".sbrun-nope", allow_fail=True)
+    assert r.returncode != 0 and "touch:" in r.stderr
 
 def test_tmp_writable():
-    r = sbrun("--no-config", "-w", "/tmp", "--", "sh", "-c", "echo ok > /tmp/sbrun-pytest && cat /tmp/sbrun-pytest")
-    assert r.stdout.strip() == "ok"
+    with TemporaryDirectory(dir="/tmp") as tmp:
+        sbrun("--no-config", "-w", "/tmp", "--", "touch", Path(tmp) / "ok")
 
 def test_extra_dir_writable(tmp_path):
-    extra = tmp_path / "extra"
+    work, extra = tmp_path / "work", tmp_path / "extra"
+    work.mkdir()
     extra.mkdir()
-    r = sbrun("--no-config", "-w", str(extra), "--", "sh", "-c", f"touch {extra}/ok && echo ok", cwd=tmp_path)
-    assert r.stdout.strip() == "ok"
+    cmd = ("--", "touch", extra / "ok")
+    r = sbrun("--no-config", *cmd, cwd=work, allow_fail=True)
+    assert r.returncode != 0
+    assert "Read-only file system" in r.stderr or "Operation not permitted" in r.stderr
+    sbrun("--no-config", "-w", extra, *cmd, cwd=work)
 
 def test_subdir_creation(tmp_path):
     r = sbrun("--no-config", "--", "sh", "-c", "mkdir -p a/b/c && echo hello > a/b/c/f && cat a/b/c/f", cwd=tmp_path)
     assert r.stdout.strip() == "hello"
-
-def test_deny_write_shows_error():
-    home = os.environ.get("HOME", "/tmp")
-    r = sbrun("--no-config", "--", "sh", "-c", f"touch {home}/.sbrun-nope 2>&1", allow_fail=True)
-    assert r.returncode != 0
-    assert "Read-only file system" in r.stdout or "Operation not permitted" in r.stdout
 
 # -- Reads --
 
@@ -122,17 +115,14 @@ def test_binaries_on_path():
 
 def test_explicit_config(tmp_path):
     cfg = tmp_path / "config.toml"
-    cfg.write_text('version = 1\nwrite = ["/tmp"]\n')
-    r = sbrun("--config", str(cfg), "--", "sh", "-c", "echo ok > /tmp/sbrun-cfg && cat /tmp/sbrun-cfg", cwd=tmp_path)
-    assert r.stdout.strip() == "ok"
+    cfg.write_text(f'write = ["{tmp_path}"]')
+    sbrun("--config", cfg, "--", "touch", tmp_path / "ok")
 
 def test_xdg_config(tmp_path):
-    xdg = tmp_path / "xdg" / "sbrun"
-    xdg.mkdir(parents=True)
-    (xdg / "config.toml").write_text('version = 1\nwrite = ["/tmp"]\n')
-    xdg_env = {"XDG_CONFIG_HOME": str(tmp_path / "xdg"), "XDG_CONFIG_DIRS": "/nonexistent"}
-    r = sbrun("--", "sh", "-c", "echo ok > /tmp/sbrun-xdg && cat /tmp/sbrun-xdg", cwd=tmp_path, env_override=xdg_env)
-    assert r.stdout.strip() == "ok"
+    xdg = tmp_path / "sbrun"
+    xdg.mkdir()
+    (xdg / "config.toml").write_text(f'write = ["{tmp_path}"]')
+    sbrun("--", "touch", tmp_path / "ok", env_override={"XDG_CONFIG_HOME": str(tmp_path)})
 
 def test_missing_config_fails():
     r = sbrun("--config", "/nonexistent/config.toml", "--", "echo", "hi", allow_fail=True)
@@ -144,24 +134,22 @@ def test_auto_creates_default_config(tmp_path):
     cfg_path = xdg / "sbrun" / "config.toml"
     assert not cfg_path.exists()
     # First run creates the config
-    sbrun("--", "sh", "-c", "echo ok", cwd=tmp_path, env_override={"XDG_CONFIG_HOME": str(xdg), "XDG_CONFIG_DIRS": "/nonexistent"})
+    env = {"XDG_CONFIG_HOME": str(xdg)}
+    sbrun("--", "true", env_override=env)
     assert cfg_path.exists()
     content = cfg_path.read_text()
     assert "version = 1" in content
     assert "optional_write" in content
     # Second run should not print creation message
-    r = sbrun("--", "sh", "-c", "echo ok", cwd=tmp_path, env_override={"XDG_CONFIG_HOME": str(xdg), "XDG_CONFIG_DIRS": "/nonexistent"})
+    r = sbrun("--", "true", env_override=env)
     assert "created default config" not in r.stderr
 
 # -- Redirect blocking --
 
-def test_redirect_to_home_blocked(tmp_path):
-    home = os.environ.get("HOME", "/tmp")
-    target = Path(f"{home}/.sbrun-redirect-test")
-    env = {**os.environ, "XDG_CONFIG_DIRS": "/nonexistent", "XDG_CONFIG_HOME": "/nonexistent"}
-    with open(target, "w") as f:
-        cmd = [str(SBRUN), "--no-config", "--", "sh", "-c", "echo blocked"]
-        r = subprocess.run(cmd, stdout=f, stderr=subprocess.PIPE, text=True, env=env)
+def test_redirect_outside_workdir_blocked(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    with (tmp_path / "output").open("w") as f:
+        r = sbrun("--no-config", "--", "echo", "blocked", cwd=work, stdout=f, allow_fail=True)
     assert r.returncode != 0
     assert "outside allowed writable paths" in r.stderr
-    target.unlink(missing_ok=True)

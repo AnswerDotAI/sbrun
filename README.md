@@ -5,11 +5,7 @@
 - **macOS**: uses the Seatbelt sandbox via `libsandbox`
 - **Linux**: uses unprivileged user namespaces + mount namespaces (inspired by [bubblewrap](https://github.com/containers/bubblewrap)) by default; when the native `sbrun` binary is installed setuid root, it automatically switches to a privileged mount-namespace backend
 
-The implementation is a single Rust crate:
-
-- the `sbrun` binary is the CLI
-- the same crate also exposes a Python `sbrun.exec(...)` API via PyO3
-- platform-specific sandboxing is selected at compile time
+The Rust crate builds one `sbrun` executable and selects the sandbox backend at compile time.
 
 ## Install
 
@@ -39,7 +35,7 @@ Build locally:
 cargo build --release
 ```
 
-Install the Python extension into an active virtualenv:
+Install the command into an active virtualenv:
 
 ```sh
 maturin develop --release
@@ -249,20 +245,17 @@ GitHub Actions applies the same user-namespace settings on its Linux runners bef
 
 ## Python
 
-The Python API is intentionally minimal and follows the same `exec` model as the CLI:
+The Python package installs the `sbrun` executable. To replace the current Python process with a sandboxed command, use `os.execvp`:
 
 ```python
-import sbrun
+import os
 
-sbrun.exec(
-    ["python3", "app.py"],
-    write=["/tmp"],
-    env_dir=["IPYTHONDIR"],
-    unset_env=["GITHUB_API_KEY"],
-)
+os.execvp("sbrun", [
+    "sbrun", "--write", "/tmp", "--env-dir", "IPYTHONDIR", "--unset-env", "GITHUB_API_KEY",
+    "--", "python3", "app.py"])
 ```
 
-On success, `sbrun.exec(...)` does not return because it replaces the current process image. On failure, it raises a Python exception.
+If Python can't start `sbrun`, `os.execvp` raises `OSError`. Once `sbrun` starts, failures use the CLI exit codes above. Use `subprocess.run` instead to return to Python when the command exits.
 
 ## Development
 
