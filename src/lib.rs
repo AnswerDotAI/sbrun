@@ -42,7 +42,7 @@ fn exit_code(err: &Error) -> i32 {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options { pub write: Vec<PathBuf>, pub env_dir: Vec<String>, pub unset_env: Vec<String>, pub config: ConfigMode }
 
 #[derive(Debug, Clone)]

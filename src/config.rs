@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 #[cfg(target_os = "macos")] const DEFAULT_CONFIG: &str = include_str!("../sbrun.default.macos.toml");
 #[cfg(target_os = "linux")] const DEFAULT_CONFIG: &str = include_str!("../sbrun.default.linux.toml");
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ConfigMode { #[default] Default, None, Explicit(PathBuf) }
 
 #[derive(Debug, Default)]

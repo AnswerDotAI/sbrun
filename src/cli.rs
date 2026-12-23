@@ -1,24 +1,16 @@
-use std::{ffi::{OsStr, OsString}, os::unix::ffi::OsStringExt, path::PathBuf};
+use std::{ffi::{OsStr, OsString}, os::unix::ffi::OsStringExt};
 
 use crate::{ConfigMode, Options, RunTarget, error::{Error, Result}};
-
-pub(crate) const CONFIG_CONFLICT: &str = "--config and --no-config cannot be used together";
 
 #[derive(Debug)]
 pub enum Command { Help, Version, KernelInstall, PromptInit(Option<String>), Run { target: RunTarget, options: Options } }
 
 pub fn parse<I>(args: I) -> Result<Command> where I: IntoIterator<Item = OsString> {
-    let mut args = args.into_iter();
-    let _program = args.next();
-
-    let mut write = Vec::new();
-    let mut env_dir = Vec::new();
-    let mut unset_env = Vec::new();
-    let mut config = ConfigMode::Default;
+    let mut args = args.into_iter().skip(1);
+    let mut options = Options::default();
+    let mut action = None;
     let mut shell_command = None;
-    let mut command: Vec<OsString> = Vec::new();
-    let mut kernel_install = false;
-    let mut prompt_init = None;
+    let mut command = Vec::new();
 
     while let Some(arg) = args.next() {
         if arg == OsStr::new("--") { command.extend(args); break; }
@@ -27,55 +19,45 @@ pub fn parse<I>(args: I) -> Result<Command> where I: IntoIterator<Item = OsStrin
             command.extend(args);
             break;
         };
+        if inline.is_some() && matches!(flag.as_str(), "help" | "version" | "kernel-install" | "no-config") {
+            return Err(usage(format!("--{flag} does not take a value")));
+        }
         match flag.as_str() {
-            "help" => { no_value(&flag, &inline)?; return Ok(Command::Help); }
-            "version" => { no_value(&flag, &inline)?; return Ok(Command::Version); }
-            "kernel-install" => {
-                no_value(&flag, &inline)?;
-                kernel_install = true;
+            "help" => return Ok(Command::Help),
+            "version" => return Ok(Command::Version),
+            "kernel-install" | "prompt-init" => {
+                if action.is_some() { return Err(not_combined(&flag)); }
+                let command = if flag == "kernel-install" { Command::KernelInstall }
+                else { Command::PromptInit(inline.map(|value| into_utf8(&flag, value)).transpose()?) };
+                action = Some((flag, command));
             }
-            "no-config" => {
-                no_value(&flag, &inline)?;
-                set_config(&mut config, ConfigMode::None)?;
-            }
-            "prompt-init" => {
-                if prompt_init.is_some() { return Err(Error::Usage("--prompt-init may only be used once".into())); }
-                prompt_init = Some(match inline { Some(value) => Some(into_utf8(&flag, value)?), None => None });
-            }
-            "write" => write.push(PathBuf::from(take_value(&flag, inline, &mut args)?)),
-            "env-dir" => env_dir.push(into_utf8(&flag, take_value(&flag, inline, &mut args)?)?),
-            "unset-env" => unset_env.push(into_utf8(&flag, take_value(&flag, inline, &mut args)?)?),
+            "no-config" => set_config(&mut options.config, ConfigMode::None)?,
+            "config" => set_config(&mut options.config, ConfigMode::Explicit(take_value(&flag, inline, &mut args)?.into()))?,
+            "write" => options.write.push(take_value(&flag, inline, &mut args)?.into()),
+            "env-dir" => options.env_dir.push(into_utf8(&flag, take_value(&flag, inline, &mut args)?)?),
+            "unset-env" => options.unset_env.push(into_utf8(&flag, take_value(&flag, inline, &mut args)?)?),
             "command" => {
-                if shell_command.is_some() { return Err(Error::Usage("--command/-c may only be used once".into())); }
+                if shell_command.is_some() { return Err(usage("--command/-c may only be used once")); }
                 shell_command = Some(into_utf8(&flag, take_value(&flag, inline, &mut args)?)?);
             }
-            "config" => {
-                let path = PathBuf::from(take_value(&flag, inline, &mut args)?);
-                set_config(&mut config, ConfigMode::Explicit(path))?;
-            }
-            _ => return Err(Error::Usage(format!("unknown option --{flag}"))),
+            _ => return Err(usage(format!("unknown option --{flag}"))),
         }
     }
 
-    let has_run_args = !write.is_empty() || !env_dir.is_empty() || !unset_env.is_empty() || shell_command.is_some() || !command.is_empty()
-        || !matches!(config, ConfigMode::Default);
-
-    if kernel_install {
-        if has_run_args || prompt_init.is_some() { return Err(Error::Usage("--kernel-install cannot be combined with other options or commands".into())); }
-        return Ok(Command::KernelInstall);
+    if let Some((flag, action)) = action {
+        return if options == Options::default() && shell_command.is_none() && command.is_empty() { Ok(action) } else { Err(not_combined(&flag)) };
     }
-    if let Some(shell) = prompt_init {
-        if has_run_args { return Err(Error::Usage("--prompt-init cannot be combined with other options or commands".into())); }
-        return Ok(Command::PromptInit(shell));
-    }
-    if shell_command.is_some() && !command.is_empty() { return Err(Error::Usage("use either --command/-c or a direct command, not both".into())); }
-
-    let target = if let Some(command) = shell_command { RunTarget::ShellCommand(command) }
-    else if command.is_empty() { RunTarget::InteractiveShell }
-    else { RunTarget::Exec(command) };
-
-    Ok(Command::Run { target, options: Options { write, env_dir, unset_env, config } })
+    let target = match (shell_command, command.is_empty()) {
+        (Some(command), true) => RunTarget::ShellCommand(command),
+        (Some(_), false) => return Err(usage("use either --command/-c or a direct command, not both")), (None, true) => RunTarget::InteractiveShell,
+        (None, false) => RunTarget::Exec(command)
+    };
+    Ok(Command::Run { target, options })
 }
+
+fn usage(message: impl Into<String>) -> Error { Error::Usage(message.into()) }
+
+fn not_combined(flag: &str) -> Error { usage(format!("--{flag} cannot be combined with other options or commands")) }
 
 pub fn help_text(program: &str) -> String {
     format!(
@@ -119,33 +101,28 @@ fn parse_option(arg: &OsStr) -> Result<Option<(String, Option<OsString>)>> {
         let (name, value) = match body.iter().position(|&b| b == b'=') {
             Some(eq) => (&body[..eq], Some(OsString::from_vec(body[eq + 1..].to_vec()))), None => (body, None)
         };
-        let name = std::str::from_utf8(name).map_err(|_| Error::Usage("option names must be utf-8".into()))?;
+        let name = std::str::from_utf8(name).map_err(|_| usage("option names must be utf-8"))?;
         return Ok(Some((name.to_string(), value)));
     }
     let text = arg.to_string_lossy();
     let mut chars = text[1..].chars();
-    let (Some(short), None) = (chars.next(), chars.next()) else { return Err(Error::Usage(format!("unknown option {text}"))); };
+    let (Some(short), None) = (chars.next(), chars.next()) else { return Err(usage(format!("unknown option {text}"))); };
     let long = match short {
-        'h' => "help", 'w' => "write", 'd' => "env-dir", 'u' => "unset-env", 'c' => "command", _ => return Err(Error::Usage(format!("unknown option -{short}")))
+        'h' => "help", 'w' => "write", 'd' => "env-dir", 'u' => "unset-env", 'c' => "command", _ => return Err(usage(format!("unknown option -{short}")))
     };
     Ok(Some((long.to_string(), None)))
 }
 
 fn take_value<I>(flag: &str, inline: Option<OsString>, args: &mut I) -> Result<OsString> where I: Iterator<Item = OsString> {
-    inline.or_else(|| args.next()).filter(|value| !value.is_empty()).ok_or_else(|| Error::Usage(format!("--{flag} requires a value")))
-}
-
-fn no_value(flag: &str, inline: &Option<OsString>) -> Result<()> {
-    if inline.is_some() { return Err(Error::Usage(format!("--{flag} does not take a value"))); }
-    Ok(())
+    inline.or_else(|| args.next()).filter(|value| !value.is_empty()).ok_or_else(|| usage(format!("--{flag} requires a value")))
 }
 
 fn set_config(slot: &mut ConfigMode, new: ConfigMode) -> Result<()> {
     if matches!((&*slot, &new), (ConfigMode::Explicit(_), ConfigMode::None) | (ConfigMode::None, ConfigMode::Explicit(_))) {
-        return Err(Error::Usage(CONFIG_CONFLICT.into()));
+        return Err(usage("--config and --no-config cannot be used together"));
     }
     *slot = new;
     Ok(())
 }
 
-fn into_utf8(flag: &str, value: OsString) -> Result<String> { value.into_string().map_err(|_| Error::Usage(format!("--{flag} value must be utf-8"))) }
+fn into_utf8(flag: &str, value: OsString) -> Result<String> { value.into_string().map_err(|_| usage(format!("--{flag} value must be utf-8"))) }
