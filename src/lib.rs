@@ -8,31 +8,30 @@ pub mod pathutil;
 pub mod prompt;
 pub mod sandbox;
 
-use std::{collections::HashSet, convert::Infallible, env, ffi::OsString, os::unix::process::CommandExt, path::{Path, PathBuf}, process::Command};
+use std::{collections::HashSet, convert::Infallible, env, ffi::OsString, os::unix::process::CommandExt, path::{Path, PathBuf}, process::{self, Command}};
 
-pub use cli::{Command as CliCommand, help_text, parse as parse_cli};
+pub use cli::{Command as CliCommand, parse as parse_cli};
 pub use config::ConfigMode;
 pub use error::{Error, Result};
 
-pub fn cli_main_with_args<I: IntoIterator<Item = OsString>>(args: I) {
-    let args: Vec<OsString> = args.into_iter().collect();
-    let program = args.first().map_or_else(|| OsString::from("sbrun"), |a| a.clone());
-    let program = program.to_string_lossy();
-    let err = match parse_cli(args) {
-        Ok(CliCommand::Help) => { print!("{}", help_text(&program)); return; }
-        Ok(CliCommand::Version) => { println!("sbrun {}", env!("CARGO_PKG_VERSION")); return; }
-        Ok(CliCommand::KernelInstall) => match admin::kernel_install() { Ok(()) => return, Err(err) => err },
-        Ok(CliCommand::PromptInit(shell)) => match prompt::init_script(shell.as_deref()) { Ok(script) => { print!("{script}"); return; } Err(err) => err },
-        Ok(CliCommand::Run { target, options }) => run(target, options).unwrap_err(),
-        Err(err) => {
-            eprintln!("sbrun: {err}");
-            eprintln!();
-            eprint!("{}", help_text(&program));
-            std::process::exit(111);
-        }
-    };
-    eprintln!("sbrun: {err}");
-    std::process::exit(exit_code(&err));
+pub fn cli_main() {
+    let command = parse_cli(env::args_os()).unwrap_or_else(|err| {
+        eprint!("sbrun: {err}\n\n{}", cli::HELP);
+        process::exit(111);
+    });
+    if let Err(err) = dispatch(command) {
+        eprintln!("sbrun: {err}");
+        process::exit(exit_code(&err));
+    }
+}
+
+fn dispatch(command: CliCommand) -> Result<()> {
+    match command {
+        CliCommand::Help => print!("{}", cli::HELP), CliCommand::Version => println!("sbrun {}", env!("CARGO_PKG_VERSION")),
+        CliCommand::KernelInstall => admin::kernel_install()?, CliCommand::PromptInit(shell) => print!("{}", prompt::init_script(shell.as_deref())?),
+        CliCommand::Run { target, options } => match run(target, options)? {}
+    }
+    Ok(())
 }
 
 fn exit_code(err: &Error) -> i32 {
@@ -49,7 +48,7 @@ pub struct Options { pub write: Vec<PathBuf>, pub env_dir: Vec<String>, pub unse
 pub enum RunTarget { InteractiveShell, ShellCommand(String), Exec(Vec<OsString>) }
 
 pub fn run(target: RunTarget, mut options: Options) -> Result<Infallible> {
-    #[cfg(target_os = "linux")] let privilege_guard = sandbox::temporarily_drop_to_real_user()?;
+    #[cfg(target_os = "linux")] let dropped = sandbox::temporarily_drop_to_real_user()?;
 
     let host = host::current()?;
     let workdir = env::current_dir().map_err(|err| Error::io("get current directory", err))?;
@@ -60,26 +59,18 @@ pub fn run(target: RunTarget, mut options: Options) -> Result<Infallible> {
 
     let mut required = config.required;
     required.append(&mut options.write);
-    let allowed = pathutil::resolve_writes(&required, &config.optional, host.home.as_deref())?;
-    pathutil::refuse_redirected_regular_stdio(&workdir, &allowed)?;
+    let mut allowed = pathutil::resolve_writes(&workdir, &required, &config.optional, host.home.as_deref())?;
+    pathutil::refuse_redirected_regular_stdio(&allowed)?;
 
     let histfile = host.home.as_ref().map(|home| home.join(host::history_file_name(&host.shell)));
     #[cfg(target_os = "linux")] let histfile = histfile.filter(|path| ensure_file(path));
     let mut command = child_command(target, &host, &workdir, histfile.as_deref(), &options)?;
+    allowed.files.extend(histfile);
     host::close_extra_fds();
 
     #[cfg(target_os = "linux")]
-    if let Some(guard) = privilege_guard { guard.restore_root()?; }
-
-    #[cfg(target_os = "macos")]
-    {
-        let tty_path = host::tty_path();
-        let profile = profile::build(&workdir, &allowed.dirs, &allowed.files, histfile.as_deref())?;
-        sandbox::apply(&profile, &workdir, &tty_path, histfile.as_deref())?;
-    }
-    #[cfg(target_os = "linux")]
-    sandbox::apply(&workdir, &allowed.dirs, &allowed.files, histfile.as_deref())?;
-
+    if dropped { sandbox::restore_root()?; }
+    sandbox::apply(&allowed)?;
     Err(Error::io("exec", command.exec()))
 }
 
@@ -135,26 +126,16 @@ fn child_command(target: RunTarget, host: &host::Host, workdir: &Path, histfile:
 }
 
 fn target_command(target: RunTarget, shell: &Path) -> Result<Command> {
-    let command = match target {
-        RunTarget::InteractiveShell => {
-            let mut command = Command::new(shell);
-            command.arg("-i");
-            command.arg0(host::login_arg0(shell));
-            command
-        }
-        RunTarget::ShellCommand(text) => {
-            let mut command = Command::new(shell);
-            command.arg("-lc").arg(text);
-            command
-        }
+    let mut command = Command::new(shell);
+    match target {
+        RunTarget::InteractiveShell => { command.arg("-i").arg0(host::login_arg0(shell)); }
+        RunTarget::ShellCommand(text) => { command.arg("-lc").arg(text); }
         RunTarget::Exec(argv) => {
-            if argv.is_empty() { return Err(Error::Usage("direct command cannot be empty".into())); }
-            let mut command = Command::new(&argv[0]);
-            command.args(&argv[1..]);
-            command
+            let [program, args @ ..] = &argv[..] else { return Err(Error::Usage("direct command cannot be empty".into())); };
+            command = Command::new(program);
+            command.args(args);
         }
-    };
-
+    }
     Ok(command)
 }
 
@@ -174,5 +155,3 @@ fn reserved_unset_env(name: &str) -> bool {
             | "BASH_SILENCE_DEPRECATION_WARNING"
     )
 }
-
-pub fn cli_main() { cli_main_with_args(env::args_os()) }

@@ -59,39 +59,36 @@ fn usage(message: impl Into<String>) -> Error { Error::Usage(message.into()) }
 
 fn not_combined(flag: &str) -> Error { usage(format!("--{flag} cannot be combined with other options or commands")) }
 
-pub fn help_text(program: &str) -> String {
-    format!(
-        "Usage: {program} [options] [--] [command [args...]]\n\
-\n\
-Run commands in a sandbox with writes confined to the current directory\n\
-tree plus explicitly allowed paths.\n\
-\n\
-Options:\n\
-  -h, --help             Show this help and exit\n\
-      --version          Show version and exit\n\
-      --kernel-install   Install Linux sysctl settings and run sysctl --system\n\
-      --prompt-init      Print shell code to show a lock icon in sandboxed prompts\n\
-  -w, --write PATH       Allow writes to PATH; may be repeated\n\
-  -d, --env-dir VAR      Set VAR to .sbrun/VAR; may be repeated\n\
-  -u, --unset-env VAR    Remove VAR from the child environment; may be repeated\n\
-  -c, --command STRING   Run STRING with $SHELL -lc\n\
-      --config PATH      Load PATH as the only config file\n\
-      --no-config        Ignore config files\n\
-  --                     Stop option parsing\n\
-\n\
-Behavior:\n\
-  With --kernel-install, install /etc/sysctl.d/90-sbrun.conf and apply it (Linux only; run as root).\n\
-  With --prompt-init[=bash|zsh], print shell init code for the lock icon prompt hook.\n\
-  With no command, start $SHELL as an interactive login shell.\n\
-  With -c/--command, run $SHELL -lc STRING.\n\
-  Otherwise run the given command directly.\n\
-\n\
-Config:\n\
-  System config: $XDG_CONFIG_DIRS/.../sbrun/config.toml\n\
-  User config:   $XDG_CONFIG_HOME/sbrun/config.toml or ~/.config/sbrun/config.toml\n\
-  Format: version = 1, write = [\"/path\"], optional_write = [\"/path\"]\n"
-    )
-}
+pub(crate) const HELP: &str = r#"Usage: sbrun [options] [--] [command [args...]]
+
+Run commands in a sandbox with writes confined to the current directory
+tree plus explicitly allowed paths.
+
+Options:
+  -h, --help             Show this help and exit
+      --version          Show version and exit
+      --kernel-install   Install Linux sysctl settings and run sysctl --system
+      --prompt-init      Print shell code to show a lock icon in sandboxed prompts
+  -w, --write PATH       Allow writes to PATH; may be repeated
+  -d, --env-dir VAR      Set VAR to .sbrun/VAR; may be repeated
+  -u, --unset-env VAR    Remove VAR from the child environment; may be repeated
+  -c, --command STRING   Run STRING with $SHELL -lc
+      --config PATH      Load PATH as the only config file
+      --no-config        Ignore config files
+  --                     Stop option parsing
+
+Behavior:
+  With --kernel-install, install /etc/sysctl.d/90-sbrun.conf and apply it (Linux only; run as root).
+  With --prompt-init[=bash|zsh], print shell init code for the lock icon prompt hook.
+  With no command, start $SHELL as an interactive login shell.
+  With -c/--command, run $SHELL -lc STRING.
+  Otherwise run the given command directly.
+
+Config:
+  System config: $XDG_CONFIG_DIRS/.../sbrun/config.toml
+  User config:   $XDG_CONFIG_HOME/sbrun/config.toml or ~/.config/sbrun/config.toml
+  Format: version = 1, write = ["/path"], optional_write = ["/path"]
+"#;
 
 /// Normalize one argument into a canonical long flag name plus optional inline (`--flag=value`) value. `Ok(None)` means the argument is not an option and starts the command. Unknown options are errors here (short form) or in the caller's match (long form).
 fn parse_option(arg: &OsStr) -> Result<Option<(String, Option<OsString>)>> {

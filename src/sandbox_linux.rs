@@ -1,141 +1,69 @@
-use std::{ffi::CString, fs, path::{Path, PathBuf}, ptr};
+use std::{ffi::CStr, fs, path::Path};
 
-use crate::error::{Error, Result};
+use crate::{error::{Error, Result}, pathutil::{AllowedWrites, path_to_cstring}};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrivilegeMode { Unprivileged, Privileged }
-
-pub struct PreflightPrivilegeGuard;
-
-pub fn temporarily_drop_to_real_user() -> Result<Option<PreflightPrivilegeGuard>> {
-    if !needs_preflight_drop(current_ids()) { return Ok(None); }
+/// Under a setuid install, act as the calling user until `restore_root`. Returns whether that changed anything.
+pub fn temporarily_drop_to_real_user() -> Result<bool> {
     let uid = unsafe { libc::getuid() };
+    if !is_privileged() || uid == 0 { return Ok(false); }
     check(unsafe { libc::seteuid(uid) }, "seteuid(real uid)")?;
-    Ok(Some(PreflightPrivilegeGuard))
+    Ok(true)
 }
 
-impl PreflightPrivilegeGuard { pub fn restore_root(self) -> Result<()> { check(unsafe { libc::seteuid(0) }, "seteuid(0)")?; Ok(()) } }
+pub fn restore_root() -> Result<()> { check(unsafe { libc::seteuid(0) }, "seteuid(0)") }
 
-pub fn apply(workdir: &Path, write_dirs: &[PathBuf], write_files: &[PathBuf], histfile: Option<&Path>) -> Result<()> {
-    match mode_from_ids(current_ids()) {
-        PrivilegeMode::Unprivileged => apply_unprivileged(workdir, write_dirs, write_files, histfile),
-        PrivilegeMode::Privileged => apply_privileged(workdir, write_dirs, write_files, histfile),
+/// Root can mount in its own user namespace and drops to the calling user afterwards. Anyone else needs a new user namespace first.
+pub fn apply(allowed: &AllowedWrites) -> Result<()> {
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let privileged = is_privileged();
+    check(unsafe { libc::unshare(libc::CLONE_NEWNS | if privileged { 0 } else { libc::CLONE_NEWUSER }) }, "unshare")?;
+    if !privileged {
+        let files =
+            [("/proc/self/setgroups", "deny".into()), ("/proc/self/uid_map", format!("{uid} {uid} 1")), ("/proc/self/gid_map", format!("{gid} {gid} 1"))];
+        for (path, text) in files { fs::write(path, text).map_err(|e| Error::io_path("write", Path::new(path), e))?; }
     }
+    setup_mounts(allowed)?;
+    if privileged { permanently_drop_privileges(uid, gid)?; }
+    check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }, "prctl(NO_NEW_PRIVS)")
 }
 
-fn apply_unprivileged(workdir: &Path, write_dirs: &[PathBuf], write_files: &[PathBuf], histfile: Option<&Path>) -> Result<()> {
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getgid() };
-
-    check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }, "prctl(NO_NEW_PRIVS)")?;
-    check(unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) }, "unshare")?;
-
-    fs::write("/proc/self/setgroups", "deny").map_err(|e| Error::io_path("write", Path::new("/proc/self/setgroups"), e))?;
-    fs::write("/proc/self/uid_map", format!("{uid} {uid} 1")).map_err(|e| Error::io_path("write", Path::new("/proc/self/uid_map"), e))?;
-    fs::write("/proc/self/gid_map", format!("{gid} {gid} 1")).map_err(|e| Error::io_path("write", Path::new("/proc/self/gid_map"), e))?;
-
-    setup_mounts(workdir, write_dirs, write_files, histfile)?;
-
-    let cwd = c_path(workdir)?;
-    check(unsafe { libc::chdir(cwd.as_ptr()) }, "chdir")?;
-
-    Ok(())
-}
-
-fn apply_privileged(workdir: &Path, write_dirs: &[PathBuf], write_files: &[PathBuf], histfile: Option<&Path>) -> Result<()> {
-    check(unsafe { libc::unshare(libc::CLONE_NEWNS) }, "unshare")?;
-    setup_mounts(workdir, write_dirs, write_files, histfile)?;
-
-    permanently_drop_privileges()?;
-    check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }, "prctl(NO_NEW_PRIVS)")?;
-
-    let cwd = c_path(workdir)?;
-    check(unsafe { libc::chdir(cwd.as_ptr()) }, "chdir")?;
-
-    Ok(())
-}
-
-fn setup_mounts(workdir: &Path, write_dirs: &[PathBuf], write_files: &[PathBuf], histfile: Option<&Path>) -> Result<()> {
-    check(unsafe { libc::mount(ptr::null(), c("/")?.as_ptr(), ptr::null(), libc::MS_PRIVATE | libc::MS_REC, ptr::null()) }, "make-private")?;
-
-    bind(Path::new("/"), Path::new("/"), true)?;
-    // A private tmpfs keeps TMPDIR=/tmp usable when /tmp is otherwise
-    // read-only, but would shadow any writable path under /tmp (including the
-    // real /tmp when explicitly allowed), so skip it in that case.
-    if !tmp_overlaps_writes(workdir, write_dirs, write_files) { tmpfs(Path::new("/tmp"))?; }
-
-    for d in std::iter::once(workdir).chain(write_dirs.iter().map(|p| p.as_path())) { bind(d, d, false)?; }
-    for f in write_files { bind(f, f, false)?; }
-    if let Some(histfile) = histfile && fs::symlink_metadata(histfile).is_ok() { bind(histfile, histfile, false)?; }
-
+fn setup_mounts(allowed: &AllowedWrites) -> Result<()> {
+    check(mount(c"none", c"/", c"none", libc::MS_PRIVATE | libc::MS_REC, c""), "make-private")?;
+    bind(Path::new("/"), true)?;
+    // A private tmpfs keeps TMPDIR=/tmp usable when /tmp is otherwise read-only, but would hide any writable path under /tmp, or /tmp itself when it's writable.
+    if !allowed.overlaps(Path::new("/tmp")) { check(mount(c"tmpfs", c"/tmp", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV, c"size=256M"), "tmpfs")?; }
+    for path in allowed.dirs.iter().chain(&allowed.files) { bind(path, false)?; }
     // Try to remount /proc for the new namespace (non-fatal)
-    let _ =
-        unsafe { libc::mount(c("proc")?.as_ptr(), c("/proc")?.as_ptr(), c("proc")?.as_ptr(), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, ptr::null()) };
-
+    let _ = mount(c"proc", c"/proc", c"proc", libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, c"");
     Ok(())
 }
 
-pub fn tmp_overlaps_writes(workdir: &Path, write_dirs: &[PathBuf], write_files: &[PathBuf]) -> bool {
-    let tmp = Path::new("/tmp");
-    std::iter::once(workdir).chain(write_dirs.iter().map(|p| p.as_path())).chain(write_files.iter().map(|p| p.as_path()))
-        .any(|p| p.starts_with(tmp) || tmp.starts_with(p))
+/// Mount `source` on `target`. The kernel ignores `source`, `kind` and `data` when `flags` only bind or change a mount.
+fn mount(source: &CStr, target: &CStr, kind: &CStr, flags: libc::c_ulong, data: &CStr) -> libc::c_int {
+    unsafe { libc::mount(source.as_ptr(), target.as_ptr(), kind.as_ptr(), flags, data.as_ptr().cast()) }
 }
 
-fn permanently_drop_privileges() -> Result<()> {
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getgid() };
-
+fn permanently_drop_privileges(uid: libc::uid_t, gid: libc::gid_t) -> Result<()> {
     check(unsafe { libc::setresgid(gid, gid, gid) }, "setresgid")?;
     check(unsafe { libc::setresuid(uid, uid, uid) }, "setresuid")?;
-
-    if unsafe { libc::geteuid() } != uid || unsafe { libc::getegid() } != gid { return Err(Error::Sandbox("failed to drop privileges permanently".into())); }
+    if unsafe { libc::geteuid() != uid || libc::getegid() != gid } { return Err(Error::Sandbox("failed to drop privileges permanently".into())); }
     Ok(())
 }
 
-fn current_ids() -> (libc::uid_t, libc::uid_t) { (unsafe { libc::getuid() }, unsafe { libc::geteuid() }) }
+fn is_privileged() -> bool { unsafe { libc::geteuid() == 0 } }
 
-pub fn mode_from_ids((_, euid): (libc::uid_t, libc::uid_t)) -> PrivilegeMode { if euid == 0 { PrivilegeMode::Privileged } else { PrivilegeMode::Unprivileged } }
-
-pub fn needs_preflight_drop((uid, euid): (libc::uid_t, libc::uid_t)) -> bool { mode_from_ids((uid, euid)) == PrivilegeMode::Privileged && uid != 0 }
-
-const AT_RECURSIVE: libc::c_int = 0x8000;
-const MOUNT_ATTR_RDONLY: u64 = 0x1;
-const MOUNT_ATTR_NOSUID: u64 = 0x2;
-
-#[repr(C)]
-struct MountAttr { attr_set: u64, attr_clr: u64, propagation: u64, userns_fd: u64 }
-
-fn mount_setattr_ro_rec(path: &Path) -> Result<()> {
-    let p = c_path(path)?;
-    let attr = MountAttr { attr_set: MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID, attr_clr: 0, propagation: 0, userns_fd: 0 };
-    let rc = unsafe { libc::syscall(libc::SYS_mount_setattr, libc::AT_FDCWD, p.as_ptr(), AT_RECURSIVE, &attr as *const _, std::mem::size_of::<MountAttr>()) };
-    if rc != 0 { return Err(Error::Sandbox(format!("mount_setattr {}: {}", path.display(), std::io::Error::last_os_error()))); }
-    Ok(())
-}
-
-fn bind(src: &Path, dest: &Path, readonly: bool) -> Result<()> {
-    let s = c_path(src)?;
-    let d = c_path(dest)?;
-    if unsafe { libc::mount(s.as_ptr(), d.as_ptr(), ptr::null(), libc::MS_BIND | libc::MS_REC, ptr::null()) } != 0 {
-        return Err(Error::Sandbox(format!("bind-mount {}: {}", src.display(), std::io::Error::last_os_error())));
-    }
-    if readonly { return mount_setattr_ro_rec(dest); }
-    let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_REC | libc::MS_NOSUID | libc::MS_NODEV;
-    if unsafe { libc::mount(ptr::null(), d.as_ptr(), ptr::null(), flags, ptr::null()) } != 0 {
-        return Err(Error::Sandbox(format!("remount {}: {}", dest.display(), std::io::Error::last_os_error())));
+/// Mount `path` onto itself, so that its own flags decide whether it's writable.
+fn bind(path: &Path, readonly: bool) -> Result<()> {
+    let target = path_to_cstring(path)?;
+    let failed = |action| Err(Error::io_path(action, path, std::io::Error::last_os_error()));
+    if mount(&target, &target, c"none", libc::MS_BIND | libc::MS_REC, c"") != 0 { return failed("bind-mount"); }
+    let (attr_set, attr_clr, flags) = if readonly { (libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NOSUID, 0, libc::AT_RECURSIVE) }
+    else { (libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV, libc::MOUNT_ATTR_RDONLY, 0) };
+    let attr = libc::mount_attr { attr_set, attr_clr, propagation: 0, userns_fd: 0 };
+    if unsafe { libc::syscall(libc::SYS_mount_setattr, libc::AT_FDCWD, target.as_ptr(), flags, &attr, size_of_val(&attr)) } != 0 {
+        return failed("mount_setattr");
     }
     Ok(())
-}
-
-fn tmpfs(dest: &Path) -> Result<()> {
-    let d = c_path(dest)?;
-    check(
-        unsafe { libc::mount(c("tmpfs")?.as_ptr(), d.as_ptr(), c("tmpfs")?.as_ptr(), libc::MS_NOSUID | libc::MS_NODEV, c("size=256M")?.as_ptr().cast()) },
-        "tmpfs")
 }
 
 fn check(ret: libc::c_int, action: &'static str) -> Result<()> { if ret != 0 { return Err(Error::io(action, std::io::Error::last_os_error())); } Ok(()) }
-
-fn c(s: &str) -> Result<CString> { CString::new(s).map_err(|_| Error::Usage("path contains NUL".into())) }
-
-fn c_path(p: &Path) -> Result<CString> { CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| Error::Usage("path contains NUL".into())) }
