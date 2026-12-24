@@ -1,4 +1,4 @@
-use std::{env, ffi::{CStr, OsStr, OsString}, io, mem::MaybeUninit, os::unix::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}};
+use std::{env, ffi::{CStr, OsStr, OsString}, io, mem::MaybeUninit, os::unix::ffi::OsStringExt, path::{Path, PathBuf}};
 
 use crate::error::{Error, Result};
 
@@ -32,17 +32,14 @@ pub fn history_file_name(shell: &Path) -> &'static str {
 pub fn shell_is_bash(shell: &Path) -> bool { shell.file_name().and_then(OsStr::to_str) == Some("bash") }
 
 pub fn login_arg0(shell: &Path) -> OsString {
-    let name = shell.file_name().unwrap_or_else(|| OsStr::new("sh")).as_bytes();
-    let mut bytes = Vec::with_capacity(name.len() + 1);
-    bytes.push(b'-');
-    bytes.extend_from_slice(name);
-    OsString::from_vec(bytes)
+    let mut arg0 = OsString::from("-");
+    arg0.push(shell.file_name().unwrap_or_else(|| OsStr::new("sh")));
+    arg0
 }
 
 #[cfg(target_os = "macos")]
 pub fn tty_path() -> PathBuf {
-    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] { if let Some(path) = tty_path_for_fd(fd) { return path; } }
-    PathBuf::from("/dev/tty")
+    [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO].into_iter().find_map(tty_path_for_fd).unwrap_or_else(|| PathBuf::from("/dev/tty"))
 }
 
 pub fn close_extra_fds() {
@@ -70,8 +67,7 @@ fn is_executable(path: &Path) -> Result<bool> {
 fn tty_path_for_fd(fd: i32) -> Option<PathBuf> {
     let mut buf = vec![0 as libc::c_char; 1024];
     if unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) } != 0 || buf[0] == 0 { return None; }
-    let bytes = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_bytes().to_vec();
-    Some(PathBuf::from(OsString::from_vec(bytes)))
+    c_path(buf.as_ptr())
 }
 
 fn c_path(ptr: *const libc::c_char) -> Option<PathBuf> { c_os_string(ptr).map(PathBuf::from) }

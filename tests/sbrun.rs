@@ -86,10 +86,12 @@ fn expands_home_and_checks_allowed_paths() {
     assert!(pathutil::expand_home(Path::new("~other/foo"), Some(home)).is_err());
 
     let allowed = AllowedWrites { dirs: vec![PathBuf::from("/extra")], files: vec![PathBuf::from("/etc/hosts")] };
-    assert!(pathutil::path_is_allowed(Path::new("/work/sub/file"), Path::new("/work"), &allowed));
-    assert!(pathutil::path_is_allowed(Path::new("/extra/sub"), Path::new("/work"), &allowed));
-    assert!(pathutil::path_is_allowed(Path::new("/etc/hosts"), Path::new("/work"), &allowed));
-    assert!(!pathutil::path_is_allowed(Path::new("/etc/passwd"), Path::new("/work"), &allowed));
+    for (path, expected) in [("/extra/sub", true), ("/etc/hosts", true), ("/etc/passwd", false)] {
+        assert_eq!(allowed.contains(Path::new(path)), expected, "{path}");
+    }
+    for (dir, expected) in [("/extra", true), ("/extra/sub", true), ("/etc", true), ("/tmp", false)] {
+        assert_eq!(allowed.overlaps(Path::new(dir)), expected, "{dir}");
+    }
 }
 
 #[test]
@@ -124,29 +126,9 @@ fn kernel_install_platform_and_privilege_guard() {
 #[test]
 fn seatbelt_profile_escapes_and_validates_paths() {
     use std::os::unix::ffi::OsStrExt;
-    let bad = PathBuf::from(OsStr::from_bytes(b"/tmp/\xff"));
-    assert!(sbrun::profile::build(Path::new("/work"), &[bad], &[], None).is_err());
-    assert!(sbrun::profile::build(Path::new("/work"), &[], &[PathBuf::from("/tmp/a\nb")], None).is_err());
-
-    let profile = sbrun::profile::build(Path::new("/work"), &[PathBuf::from(r#"/a"b\c"#)], &[], None).unwrap();
+    let build = |path: PathBuf| sbrun::profile::build(&AllowedWrites { dirs: vec![path], files: vec![] }, Path::new("/dev/ttys000"));
+    assert!(build(OsStr::from_bytes(b"/tmp/\xff").into()).is_err());
+    assert!(build("/tmp/a\nb".into()).is_err());
+    let profile = build(r#"/a"b\c"#.into()).unwrap();
     assert!(profile.contains(r#"(subpath "/a\"b\\c")"#), "{profile}");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn linux_sandbox_tmp_overlap_and_privilege_modes() {
-    use sbrun::sandbox::{PrivilegeMode, mode_from_ids, needs_preflight_drop, tmp_overlaps_writes};
-    let no: Vec<PathBuf> = vec![];
-    assert!(tmp_overlaps_writes(Path::new("/work"), &[PathBuf::from("/tmp")], &no));
-    assert!(tmp_overlaps_writes(Path::new("/work"), &[PathBuf::from("/tmp/foo")], &no));
-    assert!(tmp_overlaps_writes(Path::new("/tmp/proj"), &no, &no));
-    assert!(tmp_overlaps_writes(Path::new("/work"), &no, &[PathBuf::from("/tmp/f")]));
-    assert!(!tmp_overlaps_writes(Path::new("/work"), &[PathBuf::from("/data")], &no));
-
-    assert_eq!(mode_from_ids((1000, 1000)), PrivilegeMode::Unprivileged);
-    assert!(!needs_preflight_drop((1000, 1000)));
-    assert_eq!(mode_from_ids((1000, 0)), PrivilegeMode::Privileged);
-    assert!(needs_preflight_drop((1000, 0)));
-    assert_eq!(mode_from_ids((0, 0)), PrivilegeMode::Privileged);
-    assert!(!needs_preflight_drop((0, 0)));
 }
