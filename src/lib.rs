@@ -94,9 +94,11 @@ fn prepare_env_dirs(workdir: &Path, env_dir: &[String]) -> Result<Option<PathBuf
     Ok(Some(root))
 }
 
-/// The Linux sandbox can only bind-mount existing files, so the history file must exist before entering the sandbox. Failure just means no history.
+/// The Linux sandbox can only bind-mount existing regular files, so the history file must exist before entering the sandbox. Failure just means no history.
 #[cfg(target_os = "linux")]
-fn ensure_file(path: &Path) -> bool { use std::fs::OpenOptions; OpenOptions::new().append(true).create(true).open(path).is_ok() }
+fn ensure_file(path: &Path) -> bool {
+    std::fs::OpenOptions::new().append(true).create(true).open(path).and_then(|f| f.metadata()).is_ok_and(|m| m.is_file())
+}
 
 fn child_command(target: RunTarget, host: &host::Host, workdir: &Path, histfile: Option<&Path>, options: &Options) -> Result<Command> {
     let envdir_root = prepare_env_dirs(workdir, &options.env_dir)?;
